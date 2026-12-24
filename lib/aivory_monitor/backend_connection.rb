@@ -6,10 +6,15 @@ require "json"
 require "securerandom"
 require "base64"
 require "uri"
+require_relative "scrub"
 
 module AIVoryMonitor
   # WebSocket connection to the AIVory backend.
   class BackendConnection
+    MAX_QUEUE = 100
+    MAX_BACKOFF = 60
+    CONNECT_TIMEOUT = 10
+
     attr_reader :connected, :authenticated
 
     def initialize(config)
@@ -23,86 +28,50 @@ module AIVoryMonitor
       @message_queue = []
       @event_handlers = {}
       @mutex = Mutex.new
-      @heartbeat_thread = nil
-      @heartbeat_generation = 0
+      @worker = nil
+      @stopped = false
+      @buffer = "".b
     end
 
-    # Connects to the backend.
+    # Starts the connection thread. It reconnects until disconnect or a rejected key.
     def connect
-      return if @connected
+      @mutex.synchronize do
+        next if @worker&.alive?
 
-      begin
-        uri = URI.parse(@config.backend_url)
-        host = uri.host || "api.aivory.net"
-        port = uri.port || (uri.scheme == "wss" ? 443 : 80)
-        path = uri.path.empty? ? "/ws/agent" : uri.path
-
-        # Create TCP socket
-        @socket = TCPSocket.new(host, port)
-
-        # Wrap with SSL if wss
-        if uri.scheme == "wss"
-          ssl_context = OpenSSL::SSL::SSLContext.new
-          ssl_context.verify_mode = OpenSSL::SSL::VERIFY_PEER
-          @ssl_socket = OpenSSL::SSL::SSLSocket.new(@socket, ssl_context)
-          @ssl_socket.hostname = host
-          @ssl_socket.connect
-        end
-
-        # Perform WebSocket handshake
-        ws_key = Base64.strict_encode64(SecureRandom.random_bytes(16))
-        handshake = [
-          "GET #{path} HTTP/1.1",
-          "Host: #{host}",
-          "Upgrade: websocket",
-          "Connection: Upgrade",
-          "Sec-WebSocket-Key: #{ws_key}",
-          "Sec-WebSocket-Version: 13",
-          "Authorization: Bearer #{@config.api_key}"
-        ].join("\r\n") + "\r\n\r\n"
-
-        active_socket.write(handshake)
-
-        response = active_socket.gets("\r\n\r\n")
-        unless response&.include?("101")
-          puts "[AIVory Monitor] WebSocket handshake failed" if @config.debug
-          close_sockets
-          schedule_reconnect
-          return false
-        end
-
-        @connected = true
-        @reconnect_attempts = 0
-
-        puts "[AIVory Monitor] WebSocket connected" if @config.debug
-
-        authenticate
-
-        # Start heartbeat thread
-        start_heartbeat
-
-        # Start message receiver thread
-        start_receiver
-
-        true
-      rescue StandardError => e
-        puts "[AIVory Monitor] Connection error: #{e.message}" if @config.debug
-        close_sockets
-        schedule_reconnect
-        false
+        @stopped = false
+        @connected = false
+        @authenticated = false
+        @worker = Thread.new { run }
       end
+      true
     end
 
     # Disconnects from the backend.
     def disconnect
-      @mutex.synchronize do
-        stop_heartbeat
+      @stopped = true
+      worker = @worker
+      if worker && worker != Thread.current
+        worker.kill unless worker.join(0.5)
         close_sockets
-        @connected = false
-        @authenticated = false
       end
+      @connected = false
+      @authenticated = false
 
       puts "[AIVory Monitor] Disconnected" if @config.debug
+    end
+
+    # Waits until all queued messages are sent.
+    #
+    # @param timeout [Numeric] seconds
+    # @return [Boolean] false if messages are still queued
+    def flush(timeout = 3)
+      deadline = now + timeout
+      until @message_queue.empty?
+        return false if @stopped || !@worker&.alive? || now >= deadline
+
+        sleep(0.02)
+      end
+      true
     end
 
     # Sends an exception to the backend.
@@ -148,6 +117,10 @@ module AIVoryMonitor
 
     private
 
+    def now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+
     def active_socket
       @ssl_socket || @socket
     end
@@ -162,20 +135,179 @@ module AIVoryMonitor
     def send_message(type, payload)
       message = {
         type: type,
-        payload: payload,
+        payload: Scrub.scrub(payload),
         timestamp: (Time.now.to_f * 1000).to_i
       }
 
       json = JSON.generate(message)
 
       @mutex.synchronize do
-        if @connected && @authenticated
-          send_websocket_frame(json)
-        else
-          @message_queue << json
-          @message_queue.shift if @message_queue.size > 100
+        @message_queue << json
+        @message_queue.shift if @message_queue.size > MAX_QUEUE
+      end
+
+      # A forked process has no connection thread
+      connect if @worker && !@stopped && !@worker.alive?
+    end
+
+    # The connection thread. It is the only user of the socket.
+    def run
+      # The agent must not report its own network errors
+      Thread.current[:aivory_internal] = true
+
+      until @stopped
+        begin
+          open_socket
+          serve
+        rescue StandardError => e
+          puts "[AIVory Monitor] Connection error: #{e.message}" if @config.debug
+        end
+
+        @connected = false
+        @authenticated = false
+        close_sockets
+        wait_before_reconnect unless @stopped
+      end
+    end
+
+    def open_socket
+      uri = URI.parse(@config.backend_url)
+      host = uri.host || "api.aivory.net"
+      port = uri.port || (uri.scheme == "wss" ? 443 : 80)
+      path = uri.path.empty? ? "/ws/agent" : uri.path
+
+      @socket = Socket.tcp(host, port, connect_timeout: CONNECT_TIMEOUT)
+
+      if uri.scheme == "wss"
+        ssl_context = OpenSSL::SSL::SSLContext.new
+        ssl_context.set_params(verify_mode: OpenSSL::SSL::VERIFY_PEER)
+        @ssl_socket = OpenSSL::SSL::SSLSocket.new(@socket, ssl_context)
+        @ssl_socket.hostname = host
+        @ssl_socket.connect
+      end
+
+      ws_key = Base64.strict_encode64(SecureRandom.random_bytes(16))
+      handshake = [
+        "GET #{path} HTTP/1.1",
+        "Host: #{host}",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Key: #{ws_key}",
+        "Sec-WebSocket-Version: 13",
+        "Authorization: Bearer #{@config.api_key}"
+      ].join("\r\n") + "\r\n\r\n"
+
+      active_socket.write(handshake)
+
+      @buffer = "".b
+      deadline = now + CONNECT_TIMEOUT
+      until (head_end = @buffer.index("\r\n\r\n"))
+        raise IOError, "WebSocket handshake timed out" if now >= deadline
+
+        receive(0.05)
+      end
+      raise IOError, "WebSocket handshake failed" unless @buffer[0, head_end].lines.first.to_s.include?("101")
+
+      @buffer = @buffer.byteslice(head_end + 4, @buffer.bytesize)
+      @connected = true
+      puts "[AIVory Monitor] WebSocket connected" if @config.debug
+    end
+
+    def serve
+      authenticate
+      next_heartbeat = now + (@config.heartbeat_interval_ms / 1000.0)
+
+      until @stopped
+        receive(0.05)
+        while !@stopped && (frame = next_frame)
+          handle_message(frame)
+        end
+        next unless @authenticated && !@stopped
+
+        send_queued
+        if now >= next_heartbeat
+          send_heartbeat
+          next_heartbeat = now + (@config.heartbeat_interval_ms / 1000.0)
         end
       end
+    end
+
+    # Reads what is there into the buffer. Raises when the peer is gone.
+    def receive(timeout)
+      IO.select([@socket], nil, nil, timeout)
+      loop do
+        chunk = active_socket.read_nonblock(65_536, exception: false)
+        break if chunk.is_a?(Symbol)
+        raise EOFError, "connection closed" if chunk.nil?
+
+        @buffer << chunk
+      end
+    end
+
+    def next_frame
+      loop do
+        return nil if @buffer.bytesize < 2
+
+        byte1, byte2 = @buffer.unpack("CC")
+        length = byte2 & 0x7f
+        offset = 2
+        if length == 126
+          return nil if @buffer.bytesize < 4
+
+          length = @buffer.byteslice(2, 2).unpack1("n")
+          offset = 4
+        elsif length == 127
+          return nil if @buffer.bytesize < 10
+
+          length = @buffer.byteslice(2, 8).unpack1("Q>")
+          offset = 10
+        end
+        mask = nil
+        if byte2.anybits?(0x80)
+          mask = @buffer.byteslice(offset, 4)
+          offset += 4
+        end
+        return nil if @buffer.bytesize < offset + length
+
+        payload = @buffer.byteslice(offset, length)
+        @buffer = @buffer.byteslice(offset + length, @buffer.bytesize)
+        payload = payload.bytes.map.with_index { |b, i| b ^ mask.getbyte(i % 4) }.pack("C*") if mask
+
+        case byte1 & 0x0f
+        when 0x8 then raise EOFError, "closed by the backend"
+        when 0x9 then send_websocket_frame(payload, 0xA)
+        when 0x1 then return payload.force_encoding(Encoding::UTF_8)
+        end
+      end
+    end
+
+    # A message leaves the queue only after it was written.
+    def send_queued
+      while (json = @mutex.synchronize { @message_queue.first })
+        send_websocket_frame(json)
+        @mutex.synchronize { @message_queue.shift if @message_queue.first.equal?(json) }
+      end
+    end
+
+    def send_heartbeat
+      send_websocket_frame(JSON.generate(
+        type: "heartbeat",
+        payload: {
+          timestamp: (Time.now.to_f * 1000).to_i,
+          agent_id: @agent_id,
+          metrics: { memory_mb: get_memory_usage }
+        },
+        timestamp: (Time.now.to_f * 1000).to_i
+      ))
+    end
+
+    def wait_before_reconnect
+      @reconnect_attempts += 1
+      delay = [2**[@reconnect_attempts - 1, 6].min, MAX_BACKOFF].min
+      puts "[AIVory Monitor] Reconnecting in #{delay}s (attempt #{@reconnect_attempts})" if @config.debug
+
+      deadline = now + delay
+      sleep(0.05) while !@stopped && now < deadline
     end
 
     def authenticate
@@ -200,53 +332,6 @@ module AIVoryMonitor
       send_websocket_frame(JSON.generate(message))
     end
 
-    def start_heartbeat
-      stop_heartbeat
-
-      @heartbeat_generation += 1
-      generation = @heartbeat_generation
-
-      @heartbeat_thread = Thread.new do
-        loop do
-          sleep(@config.heartbeat_interval_ms / 1000.0)
-          break unless @connected
-          break unless generation == @heartbeat_generation
-
-          send_message("heartbeat", {
-            timestamp: (Time.now.to_f * 1000).to_i,
-            agent_id: @agent_id,
-            metrics: {
-              memory_mb: get_memory_usage
-            }
-          })
-        end
-      end
-    end
-
-    def stop_heartbeat
-      @heartbeat_generation += 1
-      @heartbeat_thread&.kill
-      @heartbeat_thread = nil
-    end
-
-    def start_receiver
-      Thread.new do
-        loop do
-          break unless @connected
-
-          begin
-            frame = read_websocket_frame
-            handle_message(frame) if frame
-          rescue StandardError => e
-            puts "[AIVory Monitor] Receive error: #{e.message}" if @config.debug
-            break
-          end
-        end
-
-        handle_disconnect
-      end
-    end
-
     def handle_message(data)
       message = JSON.parse(data)
       type = message["type"]
@@ -254,6 +339,8 @@ module AIVoryMonitor
       puts "[AIVory Monitor] Received: #{type}" if @config.debug
 
       case type
+      when "heartbeat_ack"
+        # Known message, nothing to do
       when "registered"
         handle_registered(message["payload"])
       when "error"
@@ -271,53 +358,27 @@ module AIVoryMonitor
 
     def handle_registered(payload)
       @authenticated = true
-      @agent_id = payload["agent_id"] if payload["agent_id"]
-
-      # Flush queued messages
-      @mutex.synchronize do
-        @message_queue.each { |msg| send_websocket_frame(msg) }
-        @message_queue.clear
-      end
+      @reconnect_attempts = 0
+      @agent_id = payload["agent_id"] if payload && payload["agent_id"]
 
       puts "[AIVory Monitor] Agent registered" if @config.debug
     end
 
     def handle_error(payload)
-      code = payload["code"] || "unknown"
-      message = payload["message"] || "Unknown error"
+      code = payload&.fetch("code", nil) || "unknown"
+      message = payload&.fetch("message", nil) || "Unknown error"
 
       warn "[AIVory Monitor] Backend error: #{code} - #{message}"
 
-      if %w[auth_error invalid_api_key].include?(code)
-        warn "[AIVory Monitor] Authentication failed, disabling reconnect"
-        @config.max_reconnect_attempts = 0
-        disconnect
-      end
-    end
+      return unless %w[auth_error invalid_api_key].include?(code)
 
-    def handle_disconnect
-      @connected = false
-      @authenticated = false
-      schedule_reconnect
+      warn "[AIVory Monitor] Authentication failed, disabling reconnect"
+      disconnect
     end
 
     def emit(event, data)
       handler = @event_handlers[event]
       handler&.call(data)
-    end
-
-    def schedule_reconnect
-      return if @reconnect_attempts >= @config.max_reconnect_attempts
-
-      @reconnect_attempts += 1
-      delay = [1 * (2**(@reconnect_attempts - 1)), 60].min
-
-      puts "[AIVory Monitor] Reconnecting in #{delay}s (attempt #{@reconnect_attempts})" if @config.debug
-
-      Thread.new do
-        sleep(delay)
-        connect
-      end
     end
 
     def generate_agent_id
@@ -334,9 +395,10 @@ module AIVoryMonitor
       0
     end
 
-    def send_websocket_frame(payload)
+    # Raises on a write error, so that the message stays in the queue.
+    def send_websocket_frame(payload, opcode = 0x1)
       length = payload.bytesize
-      frame = [0x81].pack("C") # Text frame, FIN bit set
+      frame = [0x80 | opcode].pack("C")
 
       if length <= 125
         frame += [(length | 0x80)].pack("C")
@@ -350,60 +412,10 @@ module AIVoryMonitor
       mask = SecureRandom.random_bytes(4)
       frame += mask
 
-      masked_payload = payload.bytes.map.with_index { |b, i| b ^ mask.bytes[i % 4] }.pack("C*")
+      masked_payload = payload.bytes.map.with_index { |b, i| b ^ mask.getbyte(i % 4) }.pack("C*")
       frame += masked_payload
 
       active_socket.write(frame)
-    rescue StandardError => e
-      puts "[AIVory Monitor] Send error: #{e.message}" if @config.debug
-    end
-
-    def read_websocket_frame
-      return nil unless wait_readable(1.0)
-
-      header = active_socket.read(2)
-      return nil unless header && header.length == 2
-
-      byte1, byte2 = header.unpack("CC")
-      masked = (byte2 & 0x80) != 0
-      length = byte2 & 0x7f
-
-      if length == 126
-        return nil unless wait_readable(1.0)
-
-        length = active_socket.read(2).unpack1("n")
-      elsif length == 127
-        return nil unless wait_readable(1.0)
-
-        length = active_socket.read(8).unpack1("Q>")
-      end
-
-      if masked
-        return nil unless wait_readable(1.0)
-
-        mask = active_socket.read(4)
-        return nil unless wait_readable(1.0)
-
-        payload = active_socket.read(length)
-        payload.bytes.map.with_index { |b, i| b ^ mask.bytes[i % 4] }.pack("C*")
-      else
-        return nil unless wait_readable(1.0)
-
-        active_socket.read(length)
-      end
-    rescue StandardError
-      nil
-    end
-
-    # Waits for the socket to become readable within the given timeout.
-    #
-    # @param timeout [Float] seconds to wait
-    # @return [Boolean] true if readable, false on timeout
-    def wait_readable(timeout)
-      sock = active_socket
-      return false unless sock
-
-      IO.select([sock], nil, nil, timeout) ? true : false
     end
   end
 end

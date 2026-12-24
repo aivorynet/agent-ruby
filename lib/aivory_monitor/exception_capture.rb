@@ -5,6 +5,8 @@ require "digest"
 module AIVoryMonitor
   # Captures exceptions and their context.
   class ExceptionCapture
+    MAX_VALUES = 1000
+
     def initialize(config, connection)
       @config = config
       @connection = connection
@@ -49,6 +51,8 @@ module AIVoryMonitor
     private
 
     def handle_raise(trace_point)
+      return if Thread.current[:aivory_internal]
+
       exception = trace_point.raised_exception
 
       # Skip internal exceptions
@@ -117,7 +121,7 @@ module AIVoryMonitor
     end
 
     # Captures exception properties as local variables.
-    def capture_exception_as_variables(exception, depth = 0)
+    def capture_exception_as_variables(exception, depth = 0, budget = [MAX_VALUES])
       return {} if depth > @config.max_variable_depth
 
       variables = {}
@@ -157,7 +161,7 @@ module AIVoryMonitor
         else
           cause_var.value = cause_msg
         end
-        cause_var.children = capture_exception_as_variables(cause, depth + 1)
+        cause_var.children = capture_exception_as_variables(cause, depth + 1, budget)
         variables["cause"] = cause_var
       end
 
@@ -168,7 +172,7 @@ module AIVoryMonitor
         begin
           value = exception.instance_variable_get(ivar)
           var_name = "prop:#{ivar.to_s.sub(/^@/, '')}"
-          variables[var_name] = capture_variable(ivar.to_s, value, depth + 1)
+          variables[var_name] = capture_variable(ivar.to_s.sub(/^@/, ''), value, depth + 1, budget)
         rescue StandardError
           # Skip if can't access
         end
@@ -178,7 +182,7 @@ module AIVoryMonitor
       capture_specific_exception_properties(exception, variables, depth)
 
       # Capture Rack/Rails request context if available
-      capture_web_context(variables, depth)
+      capture_web_context(variables, depth, budget)
 
       variables
     end
@@ -233,7 +237,7 @@ module AIVoryMonitor
       end
     end
 
-    def capture_web_context(variables, depth)
+    def capture_web_context(variables, depth, budget)
       # Rack environment
       if defined?(Rack) && (env = Thread.current[:rack_env])
         rack_vars = {}
@@ -291,7 +295,7 @@ module AIVoryMonitor
               params_var.name = "params"
               params_var.type = "Hash"
               params_var.value = "Hash(#{sanitized.size})"
-              params_var.children = sanitized.transform_values { |v| capture_variable(v.class.name, v, depth + 1) }
+              params_var.children = sanitized.to_h { |k, v| [k, capture_variable(k, v, depth + 1, budget)] }
               variables["params"] = params_var
             end
           end
@@ -373,7 +377,8 @@ module AIVoryMonitor
       nil
     end
 
-    def capture_variable(name, value, depth)
+    def capture_variable(name, value, depth, budget = [MAX_VALUES])
+      budget[0] -= 1
       var = VariableData.new
       var.name = name.to_s
       var.type = value.class.name
@@ -395,15 +400,22 @@ module AIVoryMonitor
       elsif value.is_a?(Array)
         var.value = "Array(#{value.size})"
         if depth < @config.max_variable_depth && value.size <= 10
-          var.children = value.each_with_index.to_h do |v, i|
-            ["[#{i}]", capture_variable("[#{i}]", v, depth + 1)]
+          var.children = {}
+          value.each_with_index do |v, i|
+            break if budget[0] <= 0
+
+            var.children["[#{i}]"] = capture_variable("[#{i}]", v, depth + 1, budget)
           end
         end
       elsif value.is_a?(Hash)
         var.value = "Hash(#{value.size})"
         if depth < @config.max_variable_depth && value.size <= 10
-          var.children = value.transform_keys(&:to_s).transform_values do |v|
-            capture_variable(v.class.name, v, depth + 1)
+          var.children = {}
+          value.each do |k, v|
+            break if budget[0] <= 0
+
+            key = k.is_a?(String) || k.is_a?(Symbol) || k.is_a?(Numeric) ? k.to_s : k.class.name
+            var.children[key] = capture_variable(key, v, depth + 1, budget)
           end
         end
       else

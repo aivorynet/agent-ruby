@@ -24,7 +24,7 @@ module AIVoryMonitor
       @environment = environment || ENV.fetch("AIVORY_ENVIRONMENT", "production")
       @application_name = application_name || ENV["AIVORY_APP_NAME"]
       @sampling_rate = (sampling_rate || ENV.fetch("AIVORY_SAMPLING_RATE", "1.0")).to_f
-      @max_variable_depth = (max_variable_depth || ENV.fetch("AIVORY_MAX_DEPTH", "10")).to_i
+      @max_variable_depth = (max_variable_depth || ENV.fetch("AIVORY_MAX_DEPTH", "3")).to_i
       @debug = parse_boolean(debug, ENV.fetch("AIVORY_DEBUG", "false"))
       @enable_breakpoints = parse_boolean(enable_breakpoints, ENV.fetch("AIVORY_ENABLE_BREAKPOINTS", "true"))
       @heartbeat_interval_ms = (heartbeat_interval_ms || 30_000).to_i

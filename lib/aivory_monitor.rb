@@ -91,7 +91,8 @@ module AIVoryMonitor
         # Connect to backend
         @connection.connect
 
-        # Register at_exit handler
+        # Register at_exit handler. An uncaught error is already captured (TracePoint),
+        # shutdown sends it. Ruby keeps its error output and exit code.
         at_exit { shutdown }
 
         @initialized = true
@@ -131,6 +132,15 @@ module AIVoryMonitor
       @user = user
     end
 
+    # Waits until all captured errors are sent.
+    #
+    # @param timeout [Numeric] seconds
+    # @return [Boolean] false if errors are still queued
+    def flush(timeout = 3)
+      connection = @connection
+      connection ? connection.flush(timeout) : true
+    end
+
     # Shuts down the agent gracefully.
     def shutdown
       @mutex.synchronize do
@@ -140,6 +150,7 @@ module AIVoryMonitor
 
         @trace_manager&.disable
         @exception_capture&.uninstall
+        @connection&.flush
         @connection&.disconnect
 
         @initialized = false

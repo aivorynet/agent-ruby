@@ -28,7 +28,7 @@ module AIVoryMonitor
         runtime: @runtime,
         runtime_version: @runtime_version,
         stack_trace: @stack_trace.map(&:to_h),
-        local_variables: @local_variables,
+        local_variables: @local_variables&.transform_values(&:to_h),
         request_context: @request_context,
         fingerprint: @fingerprint
       }
